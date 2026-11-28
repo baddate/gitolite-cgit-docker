@@ -28,13 +28,17 @@ jobs:
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: cgit/Dockerfile
-          ignore: DL3018,DL3059,DL3003
+          # SC3040: hadolint checks against POSIX sh, but SHELL is busybox
+          # ash, which does support `set -o pipefail`.
+          ignore: DL3018,DL3059,DL3003,SC3040
 
       - name: Hadolint — gitolite/Dockerfile
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: gitolite/Dockerfile
-          ignore: DL3018,DL3059,DL3003
+          # SC3040: hadolint checks against POSIX sh, but SHELL is busybox
+          # ash, which does support `set -o pipefail`.
+          ignore: DL3018,DL3059,DL3003,SC3040
 
       # FIX: ShellCheck re-enabled; covers all entrypoints and helper scripts
       - name: ShellCheck — cgit

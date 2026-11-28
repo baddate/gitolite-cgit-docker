@@ -1,28 +1,32 @@
 #!/usr/bin/env sh
 
 # ── Runtime directory setup ───────────────────────────────────────────────────
-# All mkdir/chown/chmod in one place. Runs as root (container starts as root).
-# Permissions rationale:
-#   /run/fcgiwrap  — fcgiwrap Unix socket dir; nginx reads socket (g+rx via nginx group)
-#   /run/nginx     — nginx pid/lock files; owned by nginx
-#   /tmp/nginx     — nginx temp files; container has read-only rootfs, needs tmpfs
-#   /run/cgit-cache — cgit page cache; fcgiwrap writes, nginx has no need to write
+# The container runs unprivileged as fcgiwrap (Dockerfile USER), so there is no
+# chown here: every directory is created by — and therefore owned by — the only
+# user in play. nginx workers run as that same user, so 0700 is enough.
+#   /run/fcgiwrap   — fcgiwrap Unix socket dir
+#   /run/nginx      — nginx pid/lock files
+#   /tmp/nginx      — nginx temp files (rootfs is read-only, so this is tmpfs)
+#   /run/cgit-cache — cgit page cache, written by the CGI
+#
+# These live on tmpfs mounts that Docker creates as root:root; docker-compose.yml
+# mounts them mode=1777 so an unprivileged uid can create these subdirectories.
 setup_runtime_dirs() {
-    mkdir -p /run/fcgiwrap   && chown fcgiwrap:nginx  /run/fcgiwrap   && chmod 0750 /run/fcgiwrap
-    mkdir -p /run/nginx      && chown nginx:nginx     /run/nginx      && chmod 0755 /run/nginx
-    mkdir -p /tmp/nginx      && chown nginx:nginx     /tmp/nginx      && chmod 0700 /tmp/nginx
-    mkdir -p /run/cgit-cache && chown fcgiwrap:nginx  /run/cgit-cache && chmod 0750 /run/cgit-cache
+    mkdir -p /run/fcgiwrap   && chmod 0700 /run/fcgiwrap
+    mkdir -p /run/nginx      && chmod 0700 /run/nginx
+    mkdir -p /tmp/nginx      && chmod 0700 /tmp/nginx
+    mkdir -p /run/cgit-cache && chmod 0700 /run/cgit-cache
 }
 setup_runtime_dirs
 
 # ── cgitrc ────────────────────────────────────────────────────────────────────
 # Generated at runtime into /run (tmpfs) so the image stays read-only.
-# Owned by fcgiwrap:nginx, mode 0640: fcgiwrap reads it, nginx has no need.
+# Mode 0600: the CGI that reads it runs as the same unprivileged user that
+# writes it, so nothing else needs access.
 CONFIG=/run/cgitrc
 mkdir -p "$(dirname "$CONFIG")"
 cp /usr/local/share/cgitrc.template "$CONFIG"
-chown fcgiwrap:nginx "$CONFIG"
-chmod 0640 "$CONFIG"
+chmod 0600 "$CONFIG"
 
 # ── Dynamic Runtime Config Injection (with Comment Support) ──────────────────
 
@@ -91,9 +95,12 @@ else
 fi
 
 # ── fcgiwrap ──────────────────────────────────────────────────────────────────
+# No -u/-g: those make spawn-fcgi call setuid/setgid, which only root may do.
+# We are already fcgiwrap, and nginx runs as the same user, so 0600 on the
+# socket is sufficient — there is no second identity to grant access to.
 spawn-fcgi \
     -s /run/fcgiwrap/fcgiwrap.socket \
-    -u fcgiwrap -g nginx -M 0660 \
+    -M 0600 \
     -f /usr/bin/fcgiwrap
 
 # Wait for socket to be ready before starting nginx.

@@ -1,14 +1,47 @@
 name: cgit
 
 on:
+  workflow_call:
+    inputs:
+      extra_tag:
+        description: "Additional tag to put on the merged manifest (e.g. v1.2.3)"
+        required: false
+        type: string
+        default: ""
+      cgit_ver:
+        required: false
+        type: string
+        default: ""
+      git_ver:
+        required: false
+        type: string
+        default: ""
+      cgit_url:
+        required: false
+        type: string
+        default: ""
+      cgit_sha256:
+        required: false
+        type: string
+        default: ""
+      git_sha256:
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       cgit_ver:
-        description: "cgit version (e.g. 1.3)"
-        default: "1.3"
+        description: "cgit version (e.g. 1.3.1)"
+        default: "1.3.1"
       git_ver:
-        description: "git version (e.g. 2.53.0)"
-        default: "2.53.0"
+        description: "git version (e.g. 2.54.0)"
+        default: "2.54.0"
+      cgit_sha256:
+        description: "sha256 of the cgit snapshot tarball (required when cgit_ver changes)"
+        required: false
+      git_sha256:
+        description: "sha256 of the git tarball (required when git_ver changes)"
+        required: false
       cgit_url:
         description: cgit repo url
         required: false
@@ -22,14 +55,22 @@ env:
   REGISTRY: ghcr.io
   IMAGE: ${{ github.repository }}-cgit
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  CGIT_VER: ${{ inputs.cgit_ver || vars.CGIT_VER || '1.3' }}
+  CGIT_VER: ${{ inputs.cgit_ver || vars.CGIT_VER || '1.3.1' }}
   CGIT_URL: ${{ inputs.cgit_url || vars.CGIT_URL || 'https://git.zx2c4.com/cgit' }}
-  GIT_VER: ${{ inputs.git_ver || vars.GIT_VER || '2.53.0' }}
+  GIT_VER: ${{ inputs.git_ver || vars.GIT_VER || '2.54.0' }}
+  # Source tarball checksums. Empty means "use the default pinned in the
+  # Dockerfile"; set the repo/workflow value whenever a version above changes.
+  CGIT_SHA256: ${{ inputs.cgit_sha256 || vars.CGIT_SHA256 || '' }}
+  GIT_SHA256: ${{ inputs.git_sha256 || vars.GIT_SHA256 || '' }}
 
 jobs:
   build:
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
+
+    permissions:
+      packages: write
+      contents: read
 
     strategy:
       fail-fast: false # do not cancel other arch builds if one fails
@@ -64,10 +105,46 @@ jobs:
             type=sha,format=short
             type=raw,value=cgit
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
+            type=raw,value=${{ inputs.extra_tag }},enable=${{ inputs.extra_tag != '' }}
 
       # ─────────────────────────────────────────────
       # Build and push image by digest (per-arch)
       # ─────────────────────────────────────────────
+      # ─────────────────────────────────────────────
+      # Build once into the local daemon and scan it BEFORE anything is
+      # pushed. The push step below rebuilds from the same cache, so it is a
+      # cache hit, not a second compile.
+      # ─────────────────────────────────────────────
+      - name: Build for scan
+        uses: docker/build-push-action@v7
+        with:
+          context: ./cgit
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            CGIT_VER=cgit-${{ env.CGIT_VER }}
+            CGIT_URL=${{ env.CGIT_URL }}/snapshot
+            GIT_VER=${{ env.GIT_VER }}
+            ${{ env.CGIT_SHA256 && format('CGIT_SHA256={0}', env.CGIT_SHA256) || '' }}
+            ${{ env.GIT_SHA256 && format('GIT_SHA256={0}', env.GIT_SHA256) || '' }}
+            BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+            REVISION=${{ github.sha }}
+            VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] }}
+          load: true
+          tags: cgit:scan-candidate
+          provenance: false
+
+          # Use per-arch cache to avoid cross-arch pollution
+          cache-from: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER }}-${{ env.GIT_VER }}
+          cache-to: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER }}-${{ env.GIT_VER }},mode=max
+
+      - name: Trivy scan (blocking)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: cgit:scan-candidate
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
       - name: Build & Push
         id: build
         uses: docker/build-push-action@v7
@@ -78,6 +155,8 @@ jobs:
             CGIT_VER=cgit-${{ env.CGIT_VER }}
             CGIT_URL=${{ env.CGIT_URL }}/snapshot
             GIT_VER=${{ env.GIT_VER }}
+            ${{ env.CGIT_SHA256 && format('CGIT_SHA256={0}', env.CGIT_SHA256) || '' }}
+            ${{ env.GIT_SHA256 && format('GIT_SHA256={0}', env.GIT_SHA256) || '' }}
             BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
             REVISION=${{ github.sha }}
             VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] }}
@@ -85,10 +164,7 @@ jobs:
           provenance: false
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE }},push-by-digest=true,name-canonical=true
           labels: ${{ steps.meta.outputs.labels }}
-
-          # Use per-arch cache to avoid cross-arch pollution
           cache-from: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER }}-${{ env.GIT_VER }}
-          cache-to: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER }}-${{ env.GIT_VER }},mode=max
 
       # ─────────────────────────────────────────────
       # Export digest as artifact (required for merge)
@@ -109,16 +185,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # ─────────────────────────────────────────────
-      # Security scan (run only once on amd64)
-      # ─────────────────────────────────────────────
-      - name: Trivy scan (amd64 only)
-        if: matrix.platform == 'linux/amd64'
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
 
   # ==========================================================
   # Merge multi-arch manifest
@@ -161,6 +227,7 @@ jobs:
             type=sha,format=short
             type=raw,value=cgit
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
+            type=raw,value=${{ inputs.extra_tag }},enable=${{ inputs.extra_tag != '' }}
 
       # ─────────────────────────────────────────────
       # Create and push multi-arch manifest

@@ -1,4 +1,6 @@
 # Build context for the gitolite image is ./gitolite (see .github/workflows/gitolite.yml).
 
-# macOS metadata
-.DS_Store
+# macOS metadata. The leading **/ matters: a bare `.DS_Store` only matches the
+# context root, so nested ones (e.g. patch/.DS_Store) still reached the daemon
+# and could bust the build cache.
+**/.DS_Store

@@ -1,7 +1,8 @@
 #!/bin/sh
 
 # $1 is repo name
-cd "$GL_REPO_BASE/$1.git"
+# Bail out rather than running the git commands below in the wrong directory.
+cd "$GL_REPO_BASE/$1.git" || exit 1
 
 # If there’s already a master branch, use it
 git show-ref --verify --quiet "refs/heads/master" && \

@@ -1,4 +1,5 @@
 #!/bin/ash
+# shellcheck shell=dash  # ash is not a shellcheck dialect; dash is the closest
 
 info() { printf >&2 %s\\n "$*" ; }
 

@@ -58,12 +58,18 @@ RUN chmod +x \
 COPY entrypoint.sh          /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
-VOLUME ["/var/lib/git", "/etc/ssh"]
+# No VOLUME directive on purpose: it would make every `docker run` without an
+# explicit mount create anonymous volumes that are impossible to opt out of
+# downstream. docker-compose.yml declares git-data and ssh-data explicitly.
 
 EXPOSE 22
 
 # sshd has no built-in probe; verify the daemon process is alive.
+# Exec form (no shell): pgrep exits 1 when nothing matches, which is exactly
+# the unhealthy signal. No -q: this is busybox pgrep, which has no such flag
+# and would fail with "unrecognized option" on every probe, leaving the
+# container permanently unhealthy. The matched pid goes to the health log.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD pgrep -x sshd >/dev/null 2>&1 || exit 1
+    CMD ["pgrep", "-x", "sshd"]
 
 ENTRYPOINT ["/sbin/tini", "--", "/entrypoint.sh"]

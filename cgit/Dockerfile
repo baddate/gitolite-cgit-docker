@@ -2,30 +2,46 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Build cgit from source
 # -----------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM alpine:3.23 AS builder
+# NOTE: deliberately NOT pinned to $BUILDPLATFORM. cgit is compiled with the
+# plain native toolchain from build-base, so a builder running on the build
+# platform would emit host-arch binaries and COPY them into a runtime stage
+# that follows $TARGETPLATFORM — producing an image that dies with
+# "exec format error". Letting this stage follow $TARGETPLATFORM means a
+# cross-platform build runs under QEMU: slower, but correct. CI builds each
+# arch on a native runner, so QEMU is never involved there.
+FROM alpine:3.23 AS builder
 
-ARG TARGETPLATFORM
-ARG BUILDPLATFORM
 ARG TARGETARCH
 
 SHELL ["/bin/ash", "-euo", "pipefail", "-c"]
 
-ARG CGIT_VER=cgit-1.3
+ARG CGIT_VER=cgit-1.3.1
 ARG CGIT_URL=https://git.zx2c4.com/cgit/snapshot
-ARG GIT_VER=2.53.0
+ARG GIT_VER=2.54.0
+
+# Source tarball checksums. Both archives are fetched over the network into a
+# BuildKit cache mount, so a single poisoned download would otherwise be reused
+# by every later build — the verification below is what makes the cache safe.
+# Bump these together with the versions above; a mismatch fails the build.
+#   GIT_SHA256  — matches kernel.org's signed sha256sums.asc
+#   CGIT_SHA256 — cgit publishes no checksum file; cross-checked against the
+#                 sha512 recorded in Alpine's aports APKBUILD for cgit 1.3.1
+ARG CGIT_SHA256=c40fd71e120783d5e57d822208f3e17333cde2cd4baf3e7c8c75630b68afe12a
+ARG GIT_SHA256=f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3
 ARG CGIT_CONFIG=/run/cgitrc
 ARG CACHE_ROOT=/run/cgit-cache
 
 # openssl-dev: required by cgit (MD5 for ETag + Gravatar)
-# expat-dev: required by git's mailinfo/patch parsing linked into cgit
 # pkgconf: required to detect lua5.4 via pkg-config
+# patch: GNU patch — busybox's applet is fuzz-intolerant and fails obscurely
+#        when a cgit version bump shifts the hunks in patch/*.patch
 RUN apk add --no-cache \
     build-base \
     openssl-dev \
     zlib-dev \
     lua5.4-dev \
-    pcre2-dev \
     pkgconf \
+    patch \
     curl
 
 WORKDIR /usr/src
@@ -38,9 +54,15 @@ RUN --mount=type=cache,id=cgit-cache-${TARGETARCH},target=/usr/src/cgit-archive,
     ENC_VER="$(printf '%s' "$CGIT_VER" | sed -e 's/%/%25/g' -e 's:/:%2F:g')" && \
     ENC_VER_DASH="$(printf '%s' "$CGIT_VER" | sed -e 's/%/%25/g' -e 's:/:-:g')" && \
     ARCHIVE="/usr/src/cgit-archive/${ENC_VER_DASH}.tar.xz" && \
+    if [ -f "$ARCHIVE" ] && \
+       ! echo "${CGIT_SHA256}  ${ARCHIVE}" | sha256sum -c - >/dev/null 2>&1; then \
+        echo "cached cgit archive failed checksum verification, re-downloading" >&2; \
+        rm -f "$ARCHIVE"; \
+    fi && \
     if [ ! -f "$ARCHIVE" ]; then \
         curl -fSL --retry 3 "${CGIT_URL%/}/${ENC_VER}.tar.xz" -o "$ARCHIVE"; \
     fi && \
+    echo "${CGIT_SHA256}  ${ARCHIVE}" | sha256sum -c - && \
     tar xf "$ARCHIVE" -C /usr/src && \
     mv "/usr/src/${CGIT_VER}" /usr/src/cgit
 
@@ -51,11 +73,17 @@ RUN --mount=type=cache,id=cgit-cache-${TARGETARCH},target=/usr/src/cgit-archive,
 RUN --mount=type=cache,id=git-cache-${TARGETARCH},target=/usr/src/git-archive,sharing=locked \
     set -eux && \
     GIT_TGZ="/usr/src/git-archive/git-${GIT_VER}.tar.xz" && \
+    if [ -f "$GIT_TGZ" ] && \
+       ! echo "${GIT_SHA256}  ${GIT_TGZ}" | sha256sum -c - >/dev/null 2>&1; then \
+        echo "cached git archive failed checksum verification, re-downloading" >&2; \
+        rm -f "$GIT_TGZ"; \
+    fi && \
     if [ ! -f "$GIT_TGZ" ]; then \
         curl -fSL --retry 3 \
           "https://www.kernel.org/pub/software/scm/git/git-${GIT_VER}.tar.xz" \
           -o "$GIT_TGZ"; \
     fi && \
+    echo "${GIT_SHA256}  ${GIT_TGZ}" | sha256sum -c - && \
     tar xf "$GIT_TGZ" -C /usr/src
 
 # -----------------------------------------------------------------------------
@@ -69,6 +97,11 @@ RUN --mount=type=cache,id=git-cache-${TARGETARCH},target=/usr/src/git-archive,sh
 #   NO_REGEX      — cgit doesn't call regcomp; uses a tiny compat stub instead
 #   NO_CURL       — cgit.mk already forces NO_CURL=1; explicit for clarity
 #   LUA_PKGCONFIG — pin to lua5.4; prevents auto-detecting a wrong version
+#
+# Note on PCRE2: cgit's log search uses git's fixed-string/basic grep and never
+# sets a PCRE pattern type, so USE_LIBPCRE2 only added a build and runtime
+# dependency with no user-visible effect. Alpine's own cgit package builds
+# without it too. Dropped here, together with pcre2-dev / pcre2.
 #
 # Removed vs. previous version:
 #   NO_SVN_TESTS        — test-only flag, no effect on compiled output
@@ -89,15 +122,15 @@ RUN set -eux && \
     rm -rf git && \
     cp -al "/usr/src/git-${GIT_VER}" git
 
+# COPY fails the build if patch/ holds no *.patch, so the directory always
+# exists here and always has at least one file — no existence test needed.
 COPY patch/*.patch /usr/src/patch/
 RUN set -eux; \
-    if [ -d /usr/src/patch ]; then \
-        for f in $(ls /usr/src/patch/*.patch | sort); do \
-            echo "Applying $f..."; \
-            patch -p1 < "$f" || exit 1; \
-        done; \
-        rm -rf /usr/src/patch/; \
-    fi
+    for f in /usr/src/patch/*.patch; do \
+        echo "Applying ${f}..."; \
+        patch -p1 --no-backup-if-mismatch < "$f"; \
+    done; \
+    rm -rf /usr/src/patch/
 
 RUN set -eux && \
     make all \
@@ -106,7 +139,6 @@ RUN set -eux && \
       NO_ICONV=YesPlease \
       NO_EXPAT=YesPlease \
       NO_REGEX=NeedsStartEnd \
-      USE_LIBPCRE2=YesPlease \
       NO_CURL=YesPlease \
       LUA_PKGCONFIG=lua5.4 \
       GIT_VER=${GIT_VER} \
@@ -147,7 +179,6 @@ RUN apk add --no-cache \
         tini \
         lua5.4 \
         lua5.4-ossl \
-        pcre2 \
         socat \
         nginx \
         fcgiwrap \
@@ -179,21 +210,33 @@ RUN addgroup -g 2000 gitrepos && \
 # -----------------------------------------------------------------------------
 # Builder assets — slowest layer, only changes on version bump
 # -----------------------------------------------------------------------------
-COPY --from=builder /usr/src/cgit/cgit        /var/www/htdocs/cgit/cgit
-COPY --from=builder /usr/src/cgit/cgit.css    /var/www/htdocs/cgit/cgit.css
-COPY --from=builder /usr/src/cgit/cgit.png    /var/www/htdocs/cgit/cgit.png
-COPY --from=builder /usr/src/cgit/cgit.js     /var/www/htdocs/cgit/cgit.js
-COPY --from=builder /usr/src/cgit/favicon.ico /var/www/htdocs/cgit/favicon.ico
-COPY --from=builder /usr/src/cgit/robots.txt  /var/www/htdocs/cgit/robots.txt
-COPY --from=builder /usr/src/cgit/filters/    /usr/lib/cgit/filters/
+# Upstream cgit.css is deliberately NOT copied: the custom theme below replaces
+# it wholesale, so copying it first only produced a layer that is immediately
+# overwritten.
+# --chown/--chmod here replace the recursive chown/chmod that used to run at the
+# end of the stage and duplicated every one of these files into another layer.
+COPY --from=builder --chown=fcgiwrap:nginx --chmod=0755 \
+     /usr/src/cgit/cgit            /var/www/htdocs/cgit/cgit
+COPY --from=builder --chown=fcgiwrap:nginx \
+     /usr/src/cgit/cgit.png        /var/www/htdocs/cgit/cgit.png
+COPY --from=builder --chown=fcgiwrap:nginx \
+     /usr/src/cgit/cgit.js         /var/www/htdocs/cgit/cgit.js
+COPY --from=builder --chown=fcgiwrap:nginx \
+     /usr/src/cgit/favicon.ico     /var/www/htdocs/cgit/favicon.ico
+COPY --from=builder --chown=fcgiwrap:nginx \
+     /usr/src/cgit/robots.txt      /var/www/htdocs/cgit/robots.txt
+COPY --from=builder --chown=fcgiwrap:nginx --chmod=0755 \
+     /usr/src/cgit/filters/        /usr/lib/cgit/filters/
 
 # -----------------------------------------------------------------------------
 # Custom theme / filters — medium frequency
 # -----------------------------------------------------------------------------
-COPY cgit.css                /var/www/htdocs/cgit/cgit.css
+COPY --chown=fcgiwrap:nginx cgit.css /var/www/htdocs/cgit/cgit.css
 COPY cgitrc.template         /usr/local/share/cgitrc.template
-COPY filters/md2html                 /usr/lib/cgit/filters/html-converters/md2html
-COPY filters/syntax-highlighting.py  /usr/lib/cgit/filters/syntax-highlighting.py
+COPY --chown=fcgiwrap:nginx --chmod=0755 \
+     filters/md2html                 /usr/lib/cgit/filters/html-converters/md2html
+COPY --chown=fcgiwrap:nginx --chmod=0755 \
+     filters/syntax-highlighting.py  /usr/lib/cgit/filters/syntax-highlighting.py
 COPY theme/catppuccin_mocha.py     /usr/local/lib/cgit/catppuccin_mocha.py
 COPY theme/catppuccin_macchiato.py /usr/local/lib/cgit/catppuccin_macchiato.py
 COPY theme/catppuccin_latte.py     /usr/local/lib/cgit/catppuccin_latte.py
@@ -203,25 +246,38 @@ COPY nginx/default.conf      /etc/nginx/nginx.conf
 # -----------------------------------------------------------------------------
 # Entrypoint — changes most frequently
 # -----------------------------------------------------------------------------
-COPY entrypoint.sh /entrypoint.sh
+COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 
-RUN chmod 0755 /var/www/htdocs/cgit/cgit && \
-    chown -R fcgiwrap:nginx /var/www/htdocs/cgit && \
-    chown -R fcgiwrap:nginx /usr/lib/cgit/filters/ && \
-    chmod -R 0755 /usr/lib/cgit/filters/ && \
-    ln -snf /var/www/htdocs/cgit/cgit /var/www/htdocs/cgit/cgit.cgi && \
-    chmod +x \
-        /usr/lib/cgit/filters/html-converters/md2html \
-        /usr/lib/cgit/filters/syntax-highlighting.py \
-        /usr/lib/cgit/filters/commit-links.sh \
-        /usr/lib/cgit/filters/email-libravatar.lua \
-        /entrypoint.sh
+RUN ln -snf /var/www/htdocs/cgit/cgit /var/www/htdocs/cgit/cgit.cgi
 
-EXPOSE 80
+# ── Drop root ────────────────────────────────────────────────────────────────
+# Everything in this container runs as fcgiwrap (uid 100): nginx master and
+# workers, spawn-fcgi/fcgiwrap, the socat cache listener, and the entrypoint
+# itself. fcgiwrap's supplementary groups carry the access it needs —
+# gitrepos(2000) to read the repository volume and nginx(101) for the fcgiwrap
+# socket — so no step here requires uid 0.
+#
+# Consequences, all handled in the files involved:
+#   - nginx listens on 8080 (ports < 1024 need CAP_NET_BIND_SERVICE)
+#   - nginx.conf drops its `user` directive
+#   - entrypoint.sh no longer chowns runtime dirs or passes -u/-g to spawn-fcgi
+#   - the tmpfs mounts in docker-compose.yml need mode=1777, because Docker
+#     creates tmpfs as root:root 0755 and uid 100 could not write into them
+#
+# Numeric, and deliberately WITHOUT a group: `USER 100` resolves fcgiwrap from
+# /etc/passwd and keeps its supplementary groups, while spelling the group out
+# as `USER 100:82` would set exactly that one group and silently drop
+# gitrepos(2000) — the container would then get permission denied on every
+# repository. (Numeric also keeps hadolint DL3066 quiet.)
+USER 100
+
+EXPOSE 8080
 
 # Probe the web UI through nginx+fcgiwrap. busybox wget needs no writable FS
 # (output to /dev/null), so this works under the read-only rootfs.
+# Exec form (no shell): wget already exits non-zero on failure, so the
+# `|| exit 1` this used to carry was redundant.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD wget -q -O /dev/null http://127.0.0.1/ || exit 1
+    CMD ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
 
 ENTRYPOINT ["/sbin/tini", "--", "/entrypoint.sh"]

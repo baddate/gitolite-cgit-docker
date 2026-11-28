@@ -81,7 +81,7 @@ services:
     container_name: cgit
     restart: unless-stopped
     ports:
-      - "8080:80" # cgit web UI
+      - "8080:8080" # cgit web UI
     volumes:
       - git-data:/var/lib/git:ro # read-only — cgit never writes repos
     depends_on:
@@ -136,9 +136,11 @@ Once running:
 | Container | Port | Purpose                                    |
 | --------- | ---- | ------------------------------------------ |
 | gitolite  | `22` | SSH (git clone / push / gitolite commands) |
-| cgit      | `80` | cgit web UI served by nginx                |
+| cgit      | `8080` | cgit web UI served by nginx (unprivileged nginx cannot bind a port below 1024) |
 
 The `docker-compose.yml` maps these to `2222` and `8080` on the host by default.
+The cgit container runs as an unprivileged user (uid 100), which is why nginx
+listens on `8080` rather than `80` inside the container.
 Adjust the left-hand side of the `ports:` mapping to suit your setup.
 
 ---

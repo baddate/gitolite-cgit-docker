@@ -6,9 +6,11 @@ on:
       - "*"
 
 jobs:
-  build:
-    name: Validate and Release
+  validate:
+    name: Validate tag
     runs-on: ubuntu-latest
+    outputs:
+      is_prerelease: ${{ steps.validate_tag.outputs.is_prerelease }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -35,11 +37,44 @@ jobs:
             echo "Type: Full Release"
           fi
 
+  # Build both images from the tagged commit and put the semver tag on the
+  # merged manifests. Without this, vX.Y.Z existed only as a git tag and a
+  # GitHub release — the published images were reachable only via :latest or
+  # :sha-xxxxxxx. A path filter cannot be used for tag pushes, so the build
+  # workflows are called directly instead of being triggered by the tag.
+  images-cgit:
+    name: Build & tag cgit image
+    needs: validate
+    permissions:
+      packages: write
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/cgit.yml
+    with:
+      extra_tag: ${{ github.ref_name }}
+
+  images-gitolite:
+    name: Build & tag gitolite image
+    needs: validate
+    permissions:
+      packages: write
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/gitolite.yml
+    with:
+      extra_tag: ${{ github.ref_name }}
+
+  release:
+    name: Create GitHub Release
+    needs: [validate, images-cgit, images-gitolite]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: Create GitHub Release
-        if: success()
         uses: softprops/action-gh-release@v2
         with:
-          prerelease: ${{ steps.validate_tag.outputs.is_prerelease }}
+          prerelease: ${{ needs.validate.outputs.is_prerelease }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

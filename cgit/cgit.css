@@ -1080,3 +1080,18 @@ div#cgit table.ssdiff td.space div {
         --accent-color: var(--green);
     }
 }
+
+/* SCP-style clone URLs (e.g. git@host:repo.git) cannot be hyperlinks, so the
+ * scp-clone-url patch renders them as plain text in a <span class="scp-url">.
+ * The rule the patch adds to upstream cgit.css never reaches the image —
+ * this file replaces upstream's wholesale — and its hardcoded #00008b would
+ * be unreadable on the dark themes anyway, so the styling lives here. */
+div#cgit span.clone-url.scp-url {
+    font-family: monospace;
+    color: var(--text);
+    background: var(--mantle);
+    padding: 0 0.3em;
+    border-radius: 3px;
+    cursor: text;
+    user-select: all;
+}
