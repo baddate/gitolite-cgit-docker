@@ -65,11 +65,24 @@ RUN chmod +x /entrypoint.sh
 EXPOSE 22
 
 # sshd has no built-in probe; verify the daemon process is alive.
+#
+# -f, matching the full command line, NOT -x: OpenSSH rewrites the listener's
+# argv to "sshd: /usr/sbin/sshd -D -e [listener] 0 of 10-100 startups", and
+# busybox pgrep matches against that rather than against comm. `pgrep -x sshd`
+# therefore finds nothing even while sshd is listening, which left the
+# container permanently unhealthy and blocked anything with a
+# `depends_on: condition: service_healthy` on it.
+#
 # Exec form (no shell): pgrep exits 1 when nothing matches, which is exactly
-# the unhealthy signal. No -q: this is busybox pgrep, which has no such flag
-# and would fail with "unrecognized option" on every probe, leaving the
-# container permanently unhealthy. The matched pid goes to the health log.
+# the unhealthy signal, and there is no -q flag in busybox pgrep. The matched
+# pid goes to the health log.
+#
+# A stronger probe is a protocol-level one, `ssh-keyscan -T 2 -p 22 127.0.0.1`
+# (ssh-keyscan ships in this image and exits 0 only once sshd answers with a
+# banner). It is not used here because each probe is a real connection that
+# sshd logs, which at a 30s interval would add ~3k lines a day to the
+# container log and bury genuine auth events.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["pgrep", "-x", "sshd"]
+    CMD ["pgrep", "-f", "/usr/sbin/sshd"]
 
 ENTRYPOINT ["/sbin/tini", "--", "/entrypoint.sh"]
