@@ -14,7 +14,21 @@ fi
 # Skipped after first run (stamp file) unless FORCE_CHOWN=1.
 # Checks UID:GID — GID must be 2000 (gitrepos) so fcgiwrap in the
 # cgit container can read repositories via gitrepos group membership.
-_stamp=/var/lib/git/.gitolite/.permissions-fixed
+# The stamp deliberately does NOT live in /var/lib/git/.gitolite: that is
+# gitolite's own private directory, and creating it before gitolite has ever
+# run makes `gitolite setup` treat the installation as already initialised. It
+# then skips creating .gitolite/logs, and since its log file is the only
+# channel it has for reporting errors, the first failure surfaced as the
+# misleading pair
+#     FATAL: errors found but logfile could not be created
+#     FATAL: /var/lib/git/.gitolite/logs/gitolite-<date>.log: No such file...
+# with the real error ("'-pk' or '-a' required") never shown, and setup
+# aborting before any repository was created. A deployment on a fresh volume
+# never got off the ground.
+#
+# Existing deployments carry the old stamp inside .gitolite, so they will run
+# the ownership fix once more on the next start. It is idempotent.
+_stamp=/var/lib/git/.permissions-fixed
 _owner="$(stat -c '%u:%g' /var/lib/git 2>/dev/null || echo 0:0)"
 if [ "${FORCE_CHOWN:-}" = "1" ] || [ ! -f "$_stamp" ] || [ "$_owner" != "1000:2000" ]; then
     chown -R 1000:2000 /var/lib/git
@@ -28,9 +42,10 @@ if [ "${FORCE_CHOWN:-}" = "1" ] || [ ! -f "$_stamp" ] || [ "$_owner" != "1000:20
     # objects need a manual fix on first run.
     chmod -R g+rX /var/lib/git/repositories 2>/dev/null || true
     find /var/lib/git/repositories -type d -exec chmod g+s {} + 2>/dev/null || true
-    mkdir -p "$(dirname "$_stamp")"
-    touch "$_stamp"
-    chown 1000:2000 "$_stamp"
+    # As git, not root: everything under the gitolite home must stay owned by
+    # the user gitolite runs as.
+    su-exec git mkdir -p "$(dirname "$_stamp")"
+    su-exec git touch "$_stamp"
 fi
 
 # ── gitolite init ─────────────────────────────────────────────────────────────
