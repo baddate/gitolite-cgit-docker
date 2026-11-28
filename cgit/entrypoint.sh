@@ -1,5 +1,27 @@
 #!/usr/bin/env sh
 
+# ── Failure handling ──────────────────────────────────────────────────────────
+# Deliberately no blanket `set -e`: the GIT_* injection loop below pipes `env`
+# through grep, which exits non-zero whenever no GIT_* variable is set — a
+# perfectly normal start that must not abort. So the steps that matter check
+# themselves and say what to do about it.
+#
+# This matters because without it one early failure cascades: a /run that is
+# not writable used to produce a screenful of "[IGNORE] <key> not found in
+# template", a listener that reported itself started while its script had
+# never been created, and a final `spawn-fcgi: bind failed` twenty lines away
+# from the actual cause.
+die() {
+    echo "FATAL: $*" >&2
+    exit 1
+}
+
+# Nearly every startup failure in this container is one of two things: a path
+# that should be a writable tmpfs isn't, or it is one but root-owned 0755 while
+# we run unprivileged. Both produce EACCES/ENOENT on the paths below, so say so
+# once and reuse it.
+WHY_UNWRITABLE="the container runs as uid $(id -u) with a read-only rootfs; /run and /tmp must be tmpfs mounts with mode=1777 (see the tmpfs: block in docker-compose.yml)"
+
 # ── Runtime directory setup ───────────────────────────────────────────────────
 # The container runs unprivileged as fcgiwrap (Dockerfile USER), so there is no
 # chown here: every directory is created by — and therefore owned by — the only
@@ -12,10 +34,10 @@
 # These live on tmpfs mounts that Docker creates as root:root; docker-compose.yml
 # mounts them mode=1777 so an unprivileged uid can create these subdirectories.
 setup_runtime_dirs() {
-    mkdir -p /run/fcgiwrap   && chmod 0700 /run/fcgiwrap
-    mkdir -p /run/nginx      && chmod 0700 /run/nginx
-    mkdir -p /tmp/nginx      && chmod 0700 /tmp/nginx
-    mkdir -p /run/cgit-cache && chmod 0700 /run/cgit-cache
+    for _dir in /run/fcgiwrap /run/nginx /tmp/nginx /run/cgit-cache; do
+        mkdir -p "$_dir" || die "cannot create $_dir — $WHY_UNWRITABLE"
+        chmod 0700 "$_dir" || die "cannot chmod $_dir — $WHY_UNWRITABLE"
+    done
 }
 setup_runtime_dirs
 
@@ -24,9 +46,9 @@ setup_runtime_dirs
 # Mode 0600: the CGI that reads it runs as the same unprivileged user that
 # writes it, so nothing else needs access.
 CONFIG=/run/cgitrc
-mkdir -p "$(dirname "$CONFIG")"
-cp /usr/local/share/cgitrc.template "$CONFIG"
-chmod 0600 "$CONFIG"
+mkdir -p "$(dirname "$CONFIG")" || die "cannot create $(dirname "$CONFIG") — $WHY_UNWRITABLE"
+cp /usr/local/share/cgitrc.template "$CONFIG" || die "cannot write $CONFIG — $WHY_UNWRITABLE"
+chmod 0600 "$CONFIG" || die "cannot chmod $CONFIG — $WHY_UNWRITABLE"
 
 # ── Dynamic Runtime Config Injection (with Comment Support) ──────────────────
 
@@ -69,7 +91,7 @@ echo "Configuration injection complete."
 #   - socat forks per connection (fork) and exits after one command (EXEC).
 #
 if [ -n "${REPO_INVALIDATE_SECRET:-}" ]; then
-    cat <<EOF > /run/cgit-cleaner.sh
+    cat <<EOF > /run/cgit-cleaner.sh || die "cannot write /run/cgit-cleaner.sh — $WHY_UNWRITABLE"
 #!/bin/sh
 exec > /proc/1/fd/2 2>&1
 
@@ -83,7 +105,7 @@ else
     echo "FAIL" >&1
 fi
 EOF
-    chmod +x /run/cgit-cleaner.sh
+    chmod +x /run/cgit-cleaner.sh || die "cannot chmod /run/cgit-cleaner.sh — $WHY_UNWRITABLE"
 
     socat -u -d TCP-LISTEN:9000,bind=0.0.0.0,fork,reuseaddr \
         EXEC:"/run/cgit-cleaner.sh" \
@@ -101,15 +123,15 @@ fi
 spawn-fcgi \
     -s /run/fcgiwrap/fcgiwrap.socket \
     -M 0600 \
-    -f /usr/bin/fcgiwrap
+    -f /usr/bin/fcgiwrap \
+    || die "spawn-fcgi could not bind /run/fcgiwrap/fcgiwrap.socket — $WHY_UNWRITABLE"
 
 # Wait for socket to be ready before starting nginx.
 # Avoids 502 on the first few requests after container start.
 _timeout=50
 while [ ! -S /run/fcgiwrap/fcgiwrap.socket ]; do
     if [ "$_timeout" -le 0 ]; then
-        echo "ERROR: fcgiwrap socket not ready after 5s" >&2
-        exit 1
+        die "fcgiwrap socket /run/fcgiwrap/fcgiwrap.socket did not appear within 5s; spawn-fcgi returned success, so fcgiwrap itself most likely exited — check the lines above"
     fi
     sleep 0.1
     _timeout=$((_timeout - 1))
