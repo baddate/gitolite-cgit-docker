@@ -9,6 +9,13 @@ services:
     container_name: gitolite
     restart: unless-stopped
 
+    # Compose reads .env on its own only to interpolate ${VAR} inside THIS
+    # file; it passes nothing to the containers. Without this stanza SSH_KEY,
+    # REPO_INVALIDATE_SECRET and the rest are simply absent at runtime, which
+    # is why cache invalidation reported itself disabled in both containers.
+    # README has always documented env_file; the compose file had lost it.
+    env_file: .env
+
     # no-new-privileges:true is intentionally omitted here.
     # sshd requires root at startup to bind port 22 and manage its internal
     # privilege-separation children (ssh-privsep).  Setting no-new-privileges
@@ -58,6 +65,10 @@ services:
     pull_policy: missing
     container_name: cgit
     restart: unless-stopped
+
+    # Same as gitolite: without this the CGIT_*/GIT_* keys never reach the
+    # cgitrc injection loop and REPO_INVALIDATE_SECRET stays unset.
+    env_file: .env
 
     security_opt:
       - no-new-privileges:true

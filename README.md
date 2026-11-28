@@ -46,11 +46,11 @@ SSH_KEY_NAME=admin                      # gitolite admin username
 # Cgit options
 #
 CGIT_ROOT_TITLE=Git Repository Browser
-CGIT_DESC=A fast web interface for the git dscm
+CGIT_ROOT_DESC=A fast web interface for the git dscm
 CGIT_CLONE_PREFIX=https://git.example.com ssh://git@git.example.com
 
-CGIT_SNAPSHOT=tar.gz tar.bz2 tar.xz
-ENABLE_HTTP_CLONE=1
+CGIT_SNAPSHOTS=tar.gz tar.bz2 tar.xz
+CGIT_ENABLE_HTTP_CLONE=1
 ```
 
 ### 3. Start the stack
@@ -80,6 +80,7 @@ services:
     image: ghcr.io/baddate/gitolite-cgit-docker-cgit:latest
     container_name: cgit
     restart: unless-stopped
+    env_file: .env
     ports:
       - "8080:8080" # cgit web UI
     volumes:
@@ -119,15 +120,23 @@ Once running:
 
 | Variable            | Required | Description                                                                                                      |
 | ------------------- | -------- | ---------------------------------------------------------------------------------------------------------------- |
-| `ENABLE_HTTP_CLONE` | —        | Enable dumb-HTTP clone via cgit (`1` = enabled, default `1`)                                                     |
+| `CGIT_ENABLE_HTTP_CLONE` | —   | Enable dumb-HTTP clone via cgit (`1` = enabled, default `1`)                                                     |
 | `CGIT_CLONE_PREFIX` | —        | Space-separated clone URL prefixes shown in the web UI, e.g. `https://git.example.com ssh://git@git.example.com` |
 | `CGIT_ROOT_TITLE`   | —        | Page heading on the repository index. Default: `Git Repository Browser`                                          |
-| `CGIT_DESC`         | —        | Subtitle shown below the heading                                                                                 |
-| `CGIT_SNAPSHOT`     | —        | Enabled snapshot formats, e.g. `tar.gz tar.bz2 tar.xz`                                                           |
+| `CGIT_ROOT_DESC`    | —        | Subtitle shown below the heading                                                                                 |
+| `CGIT_SNAPSHOTS`    | —        | Enabled snapshot formats, e.g. `tar.gz tar.bz2 tar.xz`                                                           |
 
-> **Note:** cgit configuration is generated once into the shared volume at
-> `/var/lib/git/cgitrc`. Edit that file directly for any settings not covered
-> by the environment variables above. The file is not overwritten on restart.
+> **Note:** the variable name maps onto a cgitrc key — drop the `CGIT_`
+> prefix, lowercase it, turn `_` into `-` (`CGIT_ROOT_TITLE` → `root-title`).
+> The key must already be present in `cgit/cgitrc.template` (commented or not),
+> otherwise the value is reported as `[IGNORE]` and dropped. cgitrc itself is
+> regenerated from that template into `/run/cgitrc` (tmpfs) on every start, so
+> editing it inside a running container does not survive a restart — change the
+> template, or add the variable here.
+>
+> `.env` only reaches the containers because both services declare
+> `env_file: .env`. Compose's auto-loaded `.env` performs `${VAR}` substitution
+> inside the compose file and injects nothing into the containers.
 
 ---
 

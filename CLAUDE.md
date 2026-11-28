@@ -54,6 +54,10 @@ Both entrypoints generate config at container start into tmpfs/volume, keeping i
 ### Cache invalidation
 New repos appear in cgit without a restart: gitolite's `post-receive` hook sends `REPO_INVALIDATE_SECRET` over TCP 9000 to cgit's `socat` listener, which validates the token and deletes `rc-*` cache files. Port 9000 is **not** exposed by compose — only reachable inside the `git-net` bridge network.
 
+The listener answers `OK` or `FAIL` and `post-receive` reports that on stderr, so a push shows either `post-receive: cgit cache invalidated` or a warning naming the cause. Two things had to be fixed for that to work, and until they were the whole mechanism was dead without saying so:
+- **socat was unidirectional** (`-u`), which discarded the reply; and the cleaner script's `exec > /proc/1/fd/2` sent its own acknowledgement to the container log instead of the socket. The script now saves the socket on fd 3 first and writes `OK`/`FAIL` there.
+- **Docker mounts tmpfs `noexec` by default** (both `--tmpfs` and the compose `tmpfs:` shorthand), so `/run/cgit-cleaner.sh` could never be exec'd — every connection failed with `socat E execvp(...): Permission denied`. The listener now runs it as `EXEC:"/bin/sh /run/cgit-cleaner.sh"`, which only needs read permission, so no `exec` tmpfs option is demanded of the deployment. The script is `0600` (it embeds the secret), not the former `0755`.
+
 ### Services & Ports
 | Container | Container port | Compose host port | Purpose |
 |-----------|---------------|-------------------|---------|
@@ -86,9 +90,11 @@ Set in `.env` (see `.env.example`), loaded via `env_file`.
 | `FORCE_CHOWN` | gitolite | `1` re-fixes volume ownership + rewrites `.gitolite.rc` on every start |
 | `REPO_INVALIDATE_SECRET` | both | Shared secret for cache invalidation; must match in both containers |
 | `SOCAT_HOST` / `SOCAT_PORT` | gitolite | cgit listener target (default `cgit` : `9000`) |
-| `GIT_ROOT_TITLE`, `GIT_ROOT_DESC`, `GIT_CLONE_PREFIX`, `GIT_SNAPSHOTS`, `GIT_ENABLE_HTTP_CLONE`, … | cgit | Injected into cgitrc — see caveat |
+| `CGIT_ROOT_TITLE`, `CGIT_ROOT_DESC`, `CGIT_CLONE_PREFIX`, `CGIT_SNAPSHOTS`, `CGIT_ENABLE_HTTP_CLONE`, … | cgit | Injected into cgitrc — see below |
 
-> ⚠️ **cgit env-var prefix caveat**: `cgit/entrypoint.sh` matches `env | grep '^GIT_'` and strips a `GIT_` prefix to derive the cgitrc key (`GIT_ROOT_TITLE` → `root-title`). But `.env.example` and `README.md` document a `CGIT_` prefix, which this loop does **not** match — those values are silently ignored. The docs and code disagree; treat the code (`GIT_*`) as authoritative until this is reconciled. The key must already exist (commented or not) in `cgitrc.template` to be applied.
+> **`env_file` is load-bearing**: both compose services declare `env_file: .env`. Compose's auto-loaded `.env` only does `${VAR}` interpolation *inside* the compose file and injects nothing into containers, so without `env_file` every runtime variable is unset — which is what produced `[WARN] REPO_INVALIDATE_SECRET not set` in both containers. It was dropped in `5504098 chore: clean up` and restored; `README.md` had documented it all along.
+
+> **cgit env-var prefix**: `cgit/entrypoint.sh` matches `env | grep -E '^(CGIT|GIT)_'` and strips either prefix to derive the cgitrc key (`CGIT_ROOT_TITLE` → `root-title`). Prefer `CGIT_*` — that is what `.env.example` and `README.md` document, and `GIT_*` collides with git's own environment (`GIT_DIR`, `GIT_AUTHOR_NAME`, …). `GIT_*` still works so existing deployments keep running. Previously only `^GIT_` matched, so every documented `CGIT_*` value was silently ignored. The key must already exist (commented or not) in `cgitrc.template` to be applied; `README.md`'s `CGIT_DESC` / `CGIT_SNAPSHOT` / `ENABLE_HTTP_CLONE` were wrong on exactly that point and are now `CGIT_ROOT_DESC` / `CGIT_SNAPSHOTS` / `CGIT_ENABLE_HTTP_CLONE`.
 
 ## CI Workflows
 

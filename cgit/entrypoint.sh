@@ -54,14 +54,23 @@ chmod 0600 "$CONFIG" || die "cannot chmod $CONFIG — $WHY_UNWRITABLE"
 
 echo "Initializing cgitrc with environment variables..."
 
-env | grep '^GIT_' | while read -r line; do
+# Both prefixes are accepted. CGIT_* is what .env.example and README document
+# and is the one to prefer, because GIT_* collides with git's own environment
+# (GIT_DIR, GIT_AUTHOR_NAME, …). GIT_* keeps working so existing deployments
+# are not broken by this reconciliation. Previously only GIT_* matched, so
+# every documented CGIT_ROOT_TITLE / CGIT_ROOT_DESC was silently ignored.
+env | grep -E '^(CGIT|GIT)_' | while read -r line; do
     var_name=${line%%=*}
     eval var_value="\$$var_name"
 
     [ -z "$var_value" ] && continue
 
-    # Transform: GIT_ROOT_TITLE -> root-title
-    config_key=$(echo "${var_name#GIT_}" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
+    # Transform: CGIT_ROOT_TITLE / GIT_ROOT_TITLE -> root-title
+    case "$var_name" in
+        CGIT_*) _key_src=${var_name#CGIT_} ;;
+        *)      _key_src=${var_name#GIT_}  ;;
+    esac
+    config_key=$(echo "$_key_src" | tr '[:upper:]' '[:lower:]' | tr '_' '-')
 
     # Support both 'key=' and '#key='
     # 1. Check if the key exists (commented or not)
@@ -89,26 +98,47 @@ echo "Configuration injection complete."
 #   - The secret prevents any container on git-net from triggering a flush;
 #     deleting cache files is low-risk but the check costs nothing.
 #   - socat forks per connection (fork) and exits after one command (EXEC).
+#   - The listener is bidirectional (no -u): the OK/FAIL acknowledgement
+#     travels back to post-receive, which logs it on the pushing client. With
+#     -u the reply was discarded, so a secret mismatch between the two
+#     containers looked exactly like a success from the gitolite side.
 #
 if [ -n "${REPO_INVALIDATE_SECRET:-}" ]; then
     cat <<EOF > /run/cgit-cleaner.sh || die "cannot write /run/cgit-cleaner.sh — $WHY_UNWRITABLE"
 #!/bin/sh
+# fd 3 keeps the socket socat handed us on stdout; everything else is diverted
+# to the container log. Without saving it first, the \`exec >\` below would send
+# the acknowledgement to the log too and the caller would see nothing.
+exec 3>&1
 exec > /proc/1/fd/2 2>&1
 
 read -t 2 -r token
 if [ "\$token" = "$REPO_INVALIDATE_SECRET" ]; then
     find /run/cgit-cache -maxdepth 1 -name "rc-*" -delete
-    echo "[cgit-cleaner] SUCCESS: Cache cleared."
-    echo "OK" >&1
+    echo "[cgit-cleaner] SUCCESS: cache cleared"
+    echo "OK" >&3
 else
-    echo "[cgit-cleaner] FAILED: Invalid token."
-    echo "FAIL" >&1
+    echo "[cgit-cleaner] FAILED: invalid token"
+    echo "FAIL" >&3
 fi
+exec 3>&-
 EOF
-    chmod +x /run/cgit-cleaner.sh || die "cannot chmod /run/cgit-cleaner.sh — $WHY_UNWRITABLE"
+    # 0600, not 0755: the script has REPO_INVALIDATE_SECRET baked into it, so
+    # nothing but the user that runs the listener has any business reading it.
+    # It is never exec'd directly either — see the EXEC line below.
+    chmod 0600 /run/cgit-cleaner.sh || die "cannot chmod /run/cgit-cleaner.sh — $WHY_UNWRITABLE"
 
-    socat -u -d TCP-LISTEN:9000,bind=0.0.0.0,fork,reuseaddr \
-        EXEC:"/run/cgit-cleaner.sh" \
+    # /bin/sh runs the script instead of socat exec'ing it: Docker mounts tmpfs
+    # noexec by default (both `--tmpfs` and the compose `tmpfs:` shorthand), so
+    # anything under /run is unexecutable no matter what its mode bits say.
+    # exec'ing it directly failed with
+    #     socat E execvp("/run/cgit-cleaner.sh"): Permission denied
+    # on every connection — and because the listener used to be unidirectional
+    # the hook never saw that, so cache invalidation had been silently dead.
+    # Reading the file only needs read permission, which is why this works and
+    # why no `exec` tmpfs option is required of whoever deploys this.
+    socat -d TCP-LISTEN:9000,bind=0.0.0.0,fork,reuseaddr \
+        EXEC:"/bin/sh /run/cgit-cleaner.sh" \
         2>/proc/1/fd/2 &
 
     echo "[cgit-cleaner] cache invalidation listener started on :9000"

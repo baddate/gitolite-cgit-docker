@@ -20,9 +20,26 @@ if [ -z "$SECRET" ]; then
     exit 0
 fi
 
-if ! printf '%s\n' "$SECRET" | nc -w2 "$SOCAT_HOST" "$SOCAT_PORT" 2>/dev/null; then
-    # Non-fatal: cgit cache will expire on its own via cache-scanrc-ttl
-    echo "post-receive: warning: could not reach cgit cache invalidation listener" >&2
+# The listener replies OK or FAIL. Everything below is reported on stderr so it
+# reaches the pushing client through gitolite, and every outcome is non-fatal:
+# the cgit cache expires on its own via cache-scanrc-ttl.
+if response="$(printf '%s\n' "$SECRET" | nc -w2 "$SOCAT_HOST" "$SOCAT_PORT" 2>/dev/null)"; then
+    case "$response" in
+        OK*)
+            echo "post-receive: cgit cache invalidated" >&2
+            ;;
+        FAIL*)
+            echo "post-receive: warning: cgit rejected the token — REPO_INVALIDATE_SECRET differs between the gitolite and cgit containers" >&2
+            ;;
+        "")
+            echo "post-receive: warning: cgit accepted the connection but sent no acknowledgement" >&2
+            ;;
+        *)
+            echo "post-receive: warning: unexpected reply from cgit: $response" >&2
+            ;;
+    esac
+else
+    echo "post-receive: warning: could not reach cgit cache invalidation listener at $SOCAT_HOST:$SOCAT_PORT" >&2
 fi
 
 exit 0
