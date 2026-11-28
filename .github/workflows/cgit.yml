@@ -55,13 +55,25 @@ env:
   REGISTRY: ghcr.io
   IMAGE: ${{ github.repository }}-cgit
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  CGIT_VER: ${{ inputs.cgit_ver || vars.CGIT_VER || '1.3.1' }}
-  CGIT_URL: ${{ inputs.cgit_url || vars.CGIT_URL || 'https://git.zx2c4.com/cgit' }}
-  GIT_VER: ${{ inputs.git_ver || vars.GIT_VER || '2.54.0' }}
-  # Source tarball checksums. Empty means "use the default pinned in the
-  # Dockerfile"; set the repo/workflow value whenever a version above changes.
-  CGIT_SHA256: ${{ inputs.cgit_sha256 || vars.CGIT_SHA256 || '' }}
-  GIT_SHA256: ${{ inputs.git_sha256 || vars.GIT_SHA256 || '' }}
+  # cgit/Dockerfile is the SINGLE SOURCE OF TRUTH for the cgit and git
+  # versions and their checksums, because a version and its sha256 only make
+  # sense as a pair. These are therefore empty on a normal push, and every
+  # build-arg below is passed only when non-empty.
+  #
+  # They used to fall back to vars.CGIT_VER / vars.GIT_VER. That is what broke
+  # the first build after the 1.3.1 bump: repository variables still said 1.3,
+  # won over the Dockerfile default, and the build then fetched cgit-1.3 and
+  # checked it against 1.3.1's sha256. A repository variable cannot carry the
+  # matching checksum, so it can only ever desynchronise the pair — the
+  # variables (CGIT_VER, GIT_VER, CGIT_URL) are now unread and can be deleted.
+  #
+  # A workflow_dispatch run may still override, but then it must supply the
+  # matching sha256 as well, or verification fails loudly — by design.
+  CGIT_VER: ${{ inputs.cgit_ver }}
+  CGIT_URL: ${{ inputs.cgit_url }}
+  GIT_VER: ${{ inputs.git_ver }}
+  CGIT_SHA256: ${{ inputs.cgit_sha256 }}
+  GIT_SHA256: ${{ inputs.git_sha256 }}
 
 jobs:
   build:
@@ -121,9 +133,9 @@ jobs:
           context: ./cgit
           platforms: ${{ matrix.platform }}
           build-args: |
-            CGIT_VER=cgit-${{ env.CGIT_VER }}
-            CGIT_URL=${{ env.CGIT_URL }}/snapshot
-            GIT_VER=${{ env.GIT_VER }}
+            ${{ env.CGIT_VER && format('CGIT_VER=cgit-{0}', env.CGIT_VER) || '' }}
+            ${{ env.CGIT_URL && format('CGIT_URL={0}/snapshot', env.CGIT_URL) || '' }}
+            ${{ env.GIT_VER && format('GIT_VER={0}', env.GIT_VER) || '' }}
             ${{ env.CGIT_SHA256 && format('CGIT_SHA256={0}', env.CGIT_SHA256) || '' }}
             ${{ env.GIT_SHA256 && format('GIT_SHA256={0}', env.GIT_SHA256) || '' }}
             BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
@@ -134,8 +146,10 @@ jobs:
           provenance: false
 
           # Use per-arch cache to avoid cross-arch pollution
-          cache-from: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER }}-${{ env.GIT_VER }}
-          cache-to: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER }}-${{ env.GIT_VER }},mode=max
+          # 'pinned' is the scope for builds that take the versions from the
+          # Dockerfile; an overriding dispatch run gets its own scope.
+          cache-from: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER || 'pinned' }}-${{ env.GIT_VER || 'pinned' }}
+          cache-to: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER || 'pinned' }}-${{ env.GIT_VER || 'pinned' }},mode=max
 
       - name: Trivy scan (blocking)
         uses: aquasecurity/trivy-action@v0.36.0
@@ -152,9 +166,9 @@ jobs:
           context: ./cgit
           platforms: ${{ matrix.platform }}
           build-args: |
-            CGIT_VER=cgit-${{ env.CGIT_VER }}
-            CGIT_URL=${{ env.CGIT_URL }}/snapshot
-            GIT_VER=${{ env.GIT_VER }}
+            ${{ env.CGIT_VER && format('CGIT_VER=cgit-{0}', env.CGIT_VER) || '' }}
+            ${{ env.CGIT_URL && format('CGIT_URL={0}/snapshot', env.CGIT_URL) || '' }}
+            ${{ env.GIT_VER && format('GIT_VER={0}', env.GIT_VER) || '' }}
             ${{ env.CGIT_SHA256 && format('CGIT_SHA256={0}', env.CGIT_SHA256) || '' }}
             ${{ env.GIT_SHA256 && format('GIT_SHA256={0}', env.GIT_SHA256) || '' }}
             BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
@@ -164,7 +178,7 @@ jobs:
           provenance: false
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE }},push-by-digest=true,name-canonical=true
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER }}-${{ env.GIT_VER }}
+          cache-from: type=gha,scope=cgit-${{ matrix.platform }}-${{ env.CGIT_VER || 'pinned' }}-${{ env.GIT_VER || 'pinned' }}
 
       # ─────────────────────────────────────────────
       # Export digest as artifact (required for merge)
